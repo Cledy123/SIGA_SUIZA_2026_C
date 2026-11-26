@@ -2,8 +2,6 @@
 # Arranque "all-in-one" para Railway: Core + los 7 modulos en un solo contenedor.
 # El Core queda expuesto en $PORT (Railway lo inyecta) y los modulos escuchan
 # solo en 127.0.0.1 en puertos internos.
-# Nota: NO se usa el cliente psql; se usa python + psycopg (requirements.txt)
-# para hablar con la BD, para que funcione en Railway sin Docker (Railpack).
 set -e
 
 log() {
@@ -22,85 +20,48 @@ if [ -z "${DB_URL:-}" ]; then
     export DB_URL
 fi
 
+# psql no entiende el driver de SQLAlchemy.
+PSQL_URL="$DB_URL"
+case "$PSQL_URL" in
+    postgresql+asyncpg://*) PSQL_URL="postgresql://${PSQL_URL#postgresql+asyncpg://}" ;;
+    postgresql+psycopg://*) PSQL_URL="postgresql://${PSQL_URL#postgresql+psycopg://}" ;;
+    postgres://*) PSQL_URL="postgresql://${PSQL_URL#postgres://}" ;;
+esac
+
 # ---------------------------------------------------------------------------
-# 2. Esperar a PostgreSQL (via python socket, sin psql)
+# 2. Esperar a PostgreSQL
 # ---------------------------------------------------------------------------
 log "Esperando a PostgreSQL..."
-if ! python - "$DB_URL" <<'PYEOF'
-import sys, re, socket, time
-url = sys.argv[1] or ""
-m = re.match(r"postgresql(?:\+[^:]+)://[^:]+:[^@]+@([^:/]+)(?::(\d+))?", url)
-host = (m.group(1) if m else "localhost").lower()
-port = int(m.group(2) or 5432)
-for _ in range(90):
-    try:
-        socket.create_connection((host, port), timeout=3).close()
-        sys.exit(0)
-    except Exception:
-        time.sleep(2)
-sys.exit(1)
-PYEOF
-then
-    log "ERROR: PostgreSQL no respondio despues de 180 segundos."
-    exit 1
-fi
+intentos=0
+until psql "$PSQL_URL" -c "SELECT 1" >/dev/null 2>&1; do
+    intentos=$((intentos + 1))
+    if [ "$intentos" -ge 60 ]; then
+        log "ERROR: PostgreSQL no respondio despues de 120 segundos."
+        exit 1
+    fi
+    sleep 2
+done
 log "PostgreSQL disponible."
 
 # ---------------------------------------------------------------------------
 # 3. Inicializar esquema / migraciones
 # ---------------------------------------------------------------------------
 has_table() {
-    python - "$DB_URL" "$1" <<'PYEOF'
-import sys
-import psycopg
-from urllib.parse import urlparse
-url = sys.argv[1]
-table = sys.argv[2]
-u = urlparse(url)
-conn = psycopg.connect(
-    host=u.hostname or "localhost",
-    port=int(u.port or 5432),
-    user=u.username or "postgres",
-    password=u.password or "",
-    dbname=(u.path or "/siga_core").lstrip("/") or "postgres",
-)
-with conn.cursor() as cur:
-    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{table}",))
-    exists = cur.fetchone()[0]
-sys.exit(0 if exists else 1)
-PYEOF
+    psql "$PSQL_URL" -tAc "SELECT to_regclass('public.$1') IS NOT NULL" 2>/dev/null | tr -d '[:space:]'
 }
 
 if [ "${AUTO_INIT_DB:-true}" = "true" ]; then
-    if ! has_table estudiantes; then
+    if [ "$(has_table estudiantes)" != "t" ]; then
         if [ -f /app/db/schema.sql ]; then
             log "Esquema de negocio no encontrado. Aplicando /app/db/schema.sql..."
-            python - "$DB_URL" /app/db/schema.sql <<'PYEOF'
-import sys
-import psycopg
-from urllib.parse import urlparse
-url = sys.argv[1]
-path = sys.argv[2]
-u = urlparse(url)
-conn = psycopg.connect(
-    host=u.hostname or "localhost",
-    port=int(u.port or 5432),
-    user=u.username or "postgres",
-    password=u.password or "",
-    dbname=(u.path or "/siga_core").lstrip("/") or "postgres",
-)
-with open(path, "r") as f:
-    cur = conn.cursor()
-    cur.execute(f.read())
-    conn.commit()
-PYEOF
+            psql "$PSQL_URL" -v ON_ERROR_STOP=1 -f /app/db/schema.sql
             log "Esquema aplicado. Marcando Alembic en head..."
             alembic stamp head
         else
             log "ADVERTENCIA: no existe /app/db/schema.sql; solo se aplicaran migraciones."
         fi
     else
-        if ! has_table alembic_version; then
+        if [ "$(has_table alembic_version)" != "t" ]; then
             log "Base existente sin alembic_version. Marcando en head..."
             alembic stamp head
         elif [ "${SKIP_MIGRATIONS:-false}" != "true" ]; then
